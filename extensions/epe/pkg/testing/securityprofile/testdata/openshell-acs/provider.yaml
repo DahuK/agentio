@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sandbox-config-primary
+  namespace: sandbox-traffic-system
+  labels:
+    app.kubernetes.io/managed-by: openshell-callout-lab
+data:
+  config: |
+    extensionProviders:
+      - name: openshell-rest
+        httpCallout:
+          url: https://openshell-rest.openshell-callout-lab.svc.cluster.local:8443/callout
+          timeout: 2s
+          tls:
+            caSecretRef:
+              name: openshell-rest-epe-tls
+            clientCertificateSecretRef:
+              name: openshell-rest-epe-tls

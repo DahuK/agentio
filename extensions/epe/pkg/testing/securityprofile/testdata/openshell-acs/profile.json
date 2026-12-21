@@ -1,0 +1,45 @@
+{
+  "apiVersion": "agents.kruise.io/v1alpha1",
+  "kind": "SecurityProfile",
+  "metadata": {
+    "namespace": "openshell-reporter-lab",
+    "name": "weekly-only",
+    "labels": {
+      "app.kubernetes.io/managed-by": "openshell-callout-lab"
+    }
+  },
+  "spec": {
+    "selector": {
+      "matchLabels": {
+        "openshell.ai/test": "weekly-lab"
+      }
+    },
+    "rules": [
+      {
+        "name": "openshell-weekly",
+        "match": [
+          {
+            "domains": [
+              "reports.openshell-reporter-lab.svc.cluster.local"
+            ],
+            "ports": [
+              8080
+            ],
+            "schemes": [
+              "http"
+            ]
+          }
+        ],
+        "actions": {
+          "httpCallout": {
+            "provider": {
+              "name": "openshell-rest"
+            },
+            "request": {},
+            "failStrategy": "Block"
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+version: 1
+network_policies:
+  reports:
+    binaries: [{path: "/**"}]
+    endpoints:
+      - host: reports.openshell-reporter-lab.svc.cluster.local
+        port: 8080
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {method: GET, path: /team-a/weekly}
+          - allow: {method: GET, path: /team-a/monthly}
+      - host: reports.openshell-reporter-lab.svc.cluster.local
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {method: GET, path: /team-a/weekly}
+          - allow: {method: GET, path: /team-a/monthly}
