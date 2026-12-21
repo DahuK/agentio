@@ -19,16 +19,23 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
+	"istio.io/istio/pkg/test"
 
 	configv1 "github.com/openkruise/agentio/api/config/v1"
 	"github.com/openkruise/agentio/extensions/epe/pkg/extensionprovider"
 	"github.com/openkruise/agentio/extensions/epe/pkg/filters/httpcallout"
+	"github.com/openkruise/agentio/extensions/epe/pkg/subject"
 	"github.com/openkruise/agentio/extensions/epe/pkg/testing/enginetest"
+	"github.com/openkruise/agentio/pkg/features"
 )
 
 func TestScenario_HTTPCalloutPublicAPI(t *testing.T) {
@@ -203,4 +210,134 @@ spec:
 			}
 		})
 	}
+}
+
+// This test uses the public API and production registrations. The optional
+// endpoint is the loopback OpenShell demo with synthetic sandbox bindings.
+func TestOpenShellCalloutCompatibility(t *testing.T) {
+	test.SetForTest(t, &features.SandboxMode, true)
+	data, err := os.ReadFile("testdata/openshell/profile.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := string(data)
+	const weekly = "/team-a/weekly"
+	const uid = "kruise:weekly"
+	request := func(ns, label, sandbox, method, scheme, path string) *enginetest.RequestBuilder {
+		s := subject.Subject{Workload: subject.Workload{
+			Namespace: ns, Name: "reports", Labels: map[string]string{"openshell.ai/policy": label},
+		}}
+		if sandbox != "" {
+			s.Sandbox = &subject.Sandbox{UID: sandbox}
+		}
+		return enginetest.NewRequest(method, "api.example.com", path).Scheme(scheme).Subject(s).
+			Header("authorization", "synthetic").Header("x-team", "team-a").RequestID("reused-id")
+	}
+	t.Run("selection and missing provider", func(t *testing.T) {
+		h := New(t, Options{})
+		before := request("demo", "managed", uid, "GET", "https", weekly)
+		h.Run(t, before).RequirePassthrough(t)
+		h.Fixture.ApplyYAML(profile)
+		h.Run(t, request("demo", "other", uid, "GET", "https", weekly)).RequirePassthrough(t)
+		h.Run(t, request("other", "managed", uid, "GET", "https", weekly)).RequirePassthrough(t)
+		h.Run(t, request("demo", "managed", uid, "GET", "https", weekly)).
+			RequireBlocked(t, http.StatusInternalServerError)
+	})
+	provider := func(t *testing.T, handler http.Handler) *extensionprovider.Registry {
+		t.Helper()
+		endpoint := httptest.NewServer(handler)
+		t.Cleanup(endpoint.Close)
+		providers := &extensionprovider.Registry{}
+		t.Cleanup(providers.Close)
+		err := providers.Apply(&configv1.AgentioConfig{ExtensionProviders: []*configv1.ExtensionProvider{{
+			Name: "openshell-rest",
+			Provider: &configv1.ExtensionProvider_HttpCallout{HttpCallout: &configv1.HTTPCalloutProvider{
+				Url: endpoint.URL, Timeout: "3s",
+			}},
+		}}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return providers
+	}
+	t.Run("provider failure is scoped", func(t *testing.T) {
+		var calls atomic.Int32
+		providers := provider(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		h := New(t, Options{Providers: providers})
+		h.Fixture.ApplyYAML(profile)
+		h.Run(t, request("demo", "managed", uid, "GET", "https", weekly)).
+			RequireBlocked(t, http.StatusInternalServerError)
+		if calls.Load() == 0 {
+			t.Fatal("provider was not invoked")
+		}
+		before := calls.Load()
+		h.Run(t, request("other", "managed", uid, "GET", "https", weekly)).RequirePassthrough(t)
+		h.Run(t, request("demo", "other", uid, "GET", "https", weekly)).RequirePassthrough(t)
+		if calls.Load() != before {
+			t.Fatal("provider was invoked for an unselected workload")
+		}
+	})
+	t.Run("OpenShell", func(t *testing.T) {
+		endpoint := os.Getenv("AGENTIO_TEST_OPENSHELL")
+		if endpoint == "" {
+			t.Skip("run testdata/openshell/verify.sh to exercise the loopback adapter")
+		}
+		// An unmodified continue and an unselected request have the same
+		// wire outcome. Count actual HTTP calls independently of the audit.
+		var calls atomic.Int32
+		target, err := url.Parse(endpoint)
+		if err != nil || target.Scheme != "http" || target.Hostname() != "127.0.0.1" || target.Path != "/callout" {
+			t.Fatal("expected a local OpenShell callout URL")
+		}
+		providers := provider(t, &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) {
+			calls.Add(1)
+			r.Out.URL = target
+		}})
+		h := New(t, Options{Providers: providers})
+		h.Fixture.ApplyYAML(profile)
+		for _, tc := range []struct {
+			name, sandbox, method, scheme, path string
+			allow                               bool
+		}{
+			{"weekly", uid, "GET", "https", weekly, true},
+			{"monthly", uid, "GET", "https", "/team-a/monthly", false},
+			{"other team", uid, "GET", "https", "/team-b/weekly", false},
+			{"write", uid, "POST", "https", weekly, false},
+			{"cleartext", uid, "GET", "http", weekly, false},
+			{"query", uid, "GET", "https", weekly + "?page=1", false},
+			{"other sandbox", "kruise:blocked", "GET", "https", weekly, false},
+			{"unknown sandbox", "kruise:unknown", "GET", "https", weekly, false},
+			{"no sandbox", "", "GET", "https", weekly, false},
+			{"weekly after denial", uid, "GET", "https", weekly, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				before := calls.Load()
+				v := h.Run(t, request("demo", "managed", tc.sandbox, tc.method, tc.scheme, tc.path))
+				if tc.allow {
+					v.RequirePassthrough(t)
+				} else {
+					v.RequireBlocked(t, http.StatusForbidden)
+					v.RequireAction(t, "httpcallout")
+				}
+				if n := calls.Load() - before; n != 1 {
+					t.Fatalf("callout count = %d, want 1", n)
+				}
+			})
+		}
+		// A continue decision must not terminate the remaining native rules.
+		native, err := os.ReadFile("testdata/openshell/native.yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Fixture.ApplyYAML(string(native))
+		before := calls.Load()
+		v := h.Run(t, request("demo", "managed", uid, "GET", "https", weekly))
+		v.RequireBlocked(t, http.StatusUnavailableForLegalReasons)
+		if n := calls.Load() - before; n != 1 {
+			t.Fatalf("callout count before native block = %d, want 1", n)
+		}
+	})
 }
